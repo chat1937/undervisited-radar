@@ -1,162 +1,159 @@
-"""Select ridge strength by snapshot and refit with `python fit.py /path/to/kit/examples`."""
+"""Fit the breakout model from the competition kit's practice snapshots."""
 
 import argparse
 import json
-from dataclasses import dataclass
+import math
 from pathlib import Path
-from statistics import fmean
 
 from main import (
     DISCOUNTS,
     ELIGIBLE_LIMIT,
-    IDEAL,
-    MAX_PICKS,
-    features,
-    rank_candidates,
-    sigmoid,
-    week_drift,
+    IDEAL_GAINS,
+    PICK_LIMIT,
+    game_features,
+    platform_drift,
+    probability,
+    rank_games,
 )
 
 
-# L2 penalties in the same order as main.WEIGHTS.
-PENALTIES = (0.05, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0, 1.0, 0.3, 0.15, 2.0)
-STRENGTHS = (0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
-BARS = (0.2, 0.4, 0.6)
+RIDGE_GRID = (0.5, 1.0, 2.0, 4.0, 8.0)
+SLOPE_SHRINKAGE_GRID = (14.0, 30.0)
+SCORE_BARS = (0.2, 0.4, 0.6)
 
 
-@dataclass
-class Snapshot:
-    name: str
-    breakouts: set[str]
-    candidates: list[tuple[str, tuple[float, ...]]]
-
-    @property
-    def breakout_group(self):
-        count = len(self.breakouts)
-        if count == 0:
-            return "0"
-        if count < 4:
-            return "1-3"
-        if count <= MAX_PICKS:
-            return "4-10"
-        return "11+"
-
-    def training_rows(self):
-        return [(x, game_id in self.breakouts) for game_id, x in self.candidates]
-
-
-def read_snapshots(examples):
-    for source in sorted((examples / "input").glob("*.in")):
-        reference = examples / "reference" / source.with_suffix(".out").name
-        truth = json.loads(reference.read_text(encoding="utf-8")).get("breakouts")
-        if truth is None:
+def load_cases(examples):
+    cases = []
+    for path in sorted((examples / "input").glob("*.in")):
+        if path.stem == "ex1":
             continue
-        games = json.loads(source.read_text(encoding="utf-8"))["games"]
-        drift = week_drift(games)
-        candidates = [
-            (game["id"], features(game, drift))
+        reference = examples / "reference" / path.with_suffix(".out").name
+        truth = json.loads(reference.read_text(encoding="utf-8"))["breakouts"]
+        games = json.loads(path.read_text(encoding="utf-8"))["games"]
+        cases.append((path.stem, games, set(truth)))
+    return cases
+
+
+def training_rows(cases, slope_shrinkage):
+    rows = []
+    for _, games, truth in cases:
+        drift = platform_drift(games)
+        rows.extend(
+            (game_features(game, drift, slope_shrinkage=slope_shrinkage), game["id"] in truth)
             for game in games
             if game["visits"] < ELIGIBLE_LIMIT
-        ]
-        yield Snapshot(source.stem, set(truth), candidates)
+        )
+    return rows
 
 
 def solve(matrix, rhs):
     """Solve the positive definite Newton system by elimination."""
     size = len(rhs)
     for col in range(size):
-        diagonal = matrix[col][col]
         for row in range(col + 1, size):
-            factor = matrix[row][col] / diagonal
-            for j in range(col + 1, size):
-                matrix[row][j] -= factor * matrix[col][j]
-            rhs[row] -= factor * rhs[col]
-
+            ratio = matrix[row][col] / matrix[col][col]
+            rhs[row] -= ratio * rhs[col]
+            for index in range(col + 1, size):
+                matrix[row][index] -= ratio * matrix[col][index]
     solution = [0.0] * size
-    for i in reversed(range(size)):
-        tail = sum(matrix[i][j] * solution[j] for j in range(i + 1, size))
-        solution[i] = (rhs[i] - tail) / matrix[i][i]
+    for row in reversed(range(size)):
+        tail = sum(matrix[row][col] * solution[col] for col in range(row + 1, size))
+        solution[row] = (rhs[row] - tail) / matrix[row][row]
     return solution
 
 
-def fit(rows, strength):
-    size = len(PENALTIES)
-    penalties = [strength * penalty for penalty in PENALTIES]
-    weights = [-4.0] + [0.0] * (size - 1)
-    for _ in range(20):
-        gradient = [penalty * w for penalty, w in zip(penalties, weights)]
-        hessian = [[0.0] * size for _ in PENALTIES]
-        for x, y in rows:
-            p = sigmoid(sum(w * value for w, value in zip(weights, x)))
-            for i, value in enumerate(x):
-                gradient[i] += (p - y) * value
-                scale = p * (1 - p) * value
-                for j in range(i + 1):
-                    hessian[i][j] += scale * x[j]
-        for i, penalty in enumerate(penalties):
-            hessian[i][i] += penalty
-            for j in range(i):
-                hessian[j][i] = hessian[i][j]
+def objective(rows, weights, ridge):
+    loss = 0.0
+    for features, positive in rows:
+        logit = sum(value * weight for value, weight in zip(features, weights))
+        error = -logit if positive else logit
+        loss += max(0, error) + math.log1p(math.exp(-abs(error)))
+    return loss + ridge / 2 * sum(weight * weight for weight in weights[1:])
 
-        step = solve(hessian, gradient)
-        largest = max(map(abs, step))
-        damping = 2.0 / max(2.0, largest)
-        weights = [w - damping * delta for w, delta in zip(weights, step)]
-        if largest < 1e-7:
+
+def fit(rows, ridge):
+    size = len(rows[0][0])
+    positives = sum(positive for _, positive in rows)
+    weights = [math.log((positives + 0.5) / (len(rows) - positives + 0.5))]
+    weights.extend([0.0] * (size - 1))
+
+    for _ in range(40):
+        gradient = [0.0] + [ridge * weight for weight in weights[1:]]
+        curvature = [[0.0] * size for _ in weights]
+        for features, positive in rows:
+            prediction = probability(features, weights)
+            residual = prediction - positive
+            variance = prediction * (1 - prediction)
+            for i, value in enumerate(features):
+                gradient[i] += residual * value
+                scaled = variance * value
+                for j in range(i + 1):
+                    curvature[i][j] += scaled * features[j]
+
+        for i in range(size):
+            for j in range(i):
+                curvature[j][i] = curvature[i][j]
+            if i:
+                curvature[i][i] += ridge
+
+        step = solve(curvature, gradient)
+        if max(map(abs, step)) < 1e-7:
+            break
+        current_loss = objective(rows, weights, ridge)
+        scale = 1.0
+        while scale > 1e-7:
+            proposal = [weight - scale * delta for weight, delta in zip(weights, step)]
+            if objective(rows, proposal, ridge) < current_loss:
+                weights = proposal
+                break
+            scale /= 2
+        else:
             break
     return weights
 
 
-def held_out_predictions(snapshots, strength):
-    rows_by_snapshot = [snapshot.training_rows() for snapshot in snapshots]
-    for index, snapshot in enumerate(snapshots):
-        training = [row for i, rows in enumerate(rows_by_snapshot) if i != index for row in rows]
-        yield snapshot, rank_candidates(snapshot.candidates, fit(training, strength))
+def score(ranked, truth):
+    if not ranked:
+        return float(not truth)
+    earned = sum(discount for game_id, discount in zip(ranked, DISCOUNTS) if game_id in truth)
+    ideal_length = max(len(ranked), min(len(truth), PICK_LIMIT))
+    return earned / IDEAL_GAINS[ideal_length]
 
 
-def dcg(picks, breakouts):
-    if not breakouts:
-        return float(not picks)
-    gain = sum(discount for game_id, discount in zip(picks, DISCOUNTS) if game_id in breakouts)
-    return gain / IDEAL[max(len(picks), min(len(breakouts), MAX_PICKS))]
-
-
-def validate(snapshots, strength):
-    scores = {group: [] for group in ("1-3", "4-10", "11+", "0")}
-    passes = {group: [] for group in scores}
-    for snapshot, picks in held_out_predictions(snapshots, strength):
-        score = dcg(picks, snapshot.breakouts)
-        bars = BARS if snapshot.breakouts else (1.0,)
-        scores[snapshot.breakout_group].append(score)
-        passes[snapshot.breakout_group].append(fmean(score >= bar - 1e-9 for bar in bars))
-    group_scores = [fmean(values) if values else None for values in scores.values()]
-    mean_pass_rate = fmean(fmean(values) for values in passes.values() if values)
-    return group_scores, mean_pass_rate
+def validate(cases, ridge, slope_shrinkage):
+    scores = []
+    for index, (_, games, truth) in enumerate(cases):
+        training = cases[:index] + cases[index + 1:]
+        weights = fit(training_rows(training, slope_shrinkage), ridge)
+        ranked = rank_games(games, weights, slope_shrinkage=slope_shrinkage)
+        scores.append(score(ranked, truth))
+    return scores
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("examples", type=Path)
-    snapshots = list(read_snapshots(parser.parse_args().examples))
-    if len(snapshots) < 2:
-        parser.error("at least two labeled snapshots are needed for validation")
-    print("Held-out DCG by breakout count")
-    print("Ridge     1-3    4-10     11+       0  Mean DCG  Bar pass")
+    parser.add_argument("kit", type=Path, help="path to the read-only competition kit")
+    args = parser.parse_args()
+    cases = load_cases(args.kit / "examples")
+    print("shrinkage  ridge   pass counts at 0.2/0.4/0.6   mean    "
+          + "   ".join(name for name, _, _ in cases), flush=True)
     results = []
-    for strength in STRENGTHS:
-        scores, pass_rate = validate(snapshots, strength)
-        mean_score = fmean(score for score in scores if score is not None)
-        results.append((pass_rate, mean_score, strength))
-        group_scores = "  ".join(f"{score:6.3f}" if score is not None else "     -" for score in scores)
-        print(f"{strength:5g}  {group_scores}     {mean_score:.3f}     {pass_rate:.3f}")
-    # Compare competition bars first, then continuous DCG, then stronger shrinkage.
-    _, _, strength = max(results)
-    rows = [row for snapshot in snapshots for row in snapshot.training_rows()]
-    print(f"Selected ridge strength {strength:g}. Refitting on {len(snapshots)} snapshots.")
-    print("WEIGHTS = (")
-    for weight in fit(rows, strength):
-        print(f"    {weight:.10f},")
-    print(")")
+    for slope_shrinkage in SLOPE_SHRINKAGE_GRID:
+        for ridge in RIDGE_GRID:
+            scores = validate(cases, ridge, slope_shrinkage)
+            passes = [sum(value >= bar for value in scores) for bar in SCORE_BARS]
+            average = sum(scores) / len(scores)
+            results.append((passes[1], sum(passes), average, ridge, slope_shrinkage))
+            pass_counts = "/".join(str(count) for count in passes)
+            case_scores = "  ".join(f"{value:.3f}" for value in scores)
+            print(f"{slope_shrinkage:9g}  {ridge:5g}  {pass_counts:>26}   "
+                  f"{average:.3f}   {case_scores}", flush=True)
+
+    _, _, _, chosen_ridge, chosen_slope_shrinkage = max(results)
+    weights = fit(training_rows(cases, chosen_slope_shrinkage), chosen_ridge)
+    print(f"Selected ridge: {chosen_ridge:g}")
+    print(f"SLOPE_SHRINKAGE = {chosen_slope_shrinkage!r}")
+    print("WEIGHTS = (" + ", ".join(f"{weight:.10f}" for weight in weights) + ")")
 
 
 if __name__ == "__main__":
