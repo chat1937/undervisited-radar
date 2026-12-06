@@ -11,19 +11,19 @@ MAX_PICKS = 10
 DISCOUNTS = tuple(1 / math.log2(rank + 2) for rank in range(MAX_PICKS))
 IDEAL = tuple(sum(DISCOUNTS[:length]) for length in range(MAX_PICKS + 1))
 
-# Ridge logistic regression on the 12 practice snapshots. See fit.py.
+# Ridge strength 4, selected by leave-one-snapshot-out validation in fit.py.
 WEIGHTS = (
-    -2.9081325306,  # Intercept
-    1.5741621801,  # Recent traffic relative to the breakout gap
-    1.4027746896,  # Sustained log growth
-    -2.6718026506,  # Spike or fade
-    0.9040659325,  # Launch age
-    -1.3096095839,  # High traffic at launch
-    1.0249441687,  # Favorites share
-    1.0481097332,  # Session length
-    0.4336961505,  # Platform drift
-    -2.5701407363,  # Evidence of a no-breakout week
-    0.0884424211,  # Growth in the most recent days
+    -2.8029614287,  # Intercept
+    1.3347495357,  # Recent traffic relative to the breakout gap
+    1.1351999740,  # Sustained log growth
+    -1.8982206958,  # Spike or fade
+    0.4568359606,  # Launch age
+    -0.7848213791,  # High traffic at launch
+    0.8628721602,  # Favorites share
+    0.7513716777,  # Session length
+    0.4436508261,  # Platform drift
+    -1.5937414667,  # Evidence of a no-breakout week
+    0.1013489029,  # Growth in the most recent days
 )
 
 
@@ -72,7 +72,8 @@ def features(game, drift):
 
     slope = log_slope(logs)
     sustained = max(0.0, min(0.18, slope) - 0.035) / 0.07
-    sustained *= min(1.0, (active_days - 1) / 7)
+    # A week of observed history supplies six daily intervals.
+    sustained *= min(1.0, (active_days - 1) / 6)
     if active_days >= 7:
         late_growth = (recent - fmean(logs[-7:-4])) / 0.4
     else:
@@ -122,19 +123,24 @@ def best_prefix(probabilities):
     return max(range(limit + 1), key=expected.__getitem__)
 
 
+def rank_candidates(candidates, weights):
+    scored = []
+    for game_id, values in candidates:
+        log_odds = sum(w * x for w, x in zip(weights, values))
+        scored.append((sigmoid(log_odds), game_id))
+    scored.sort(key=lambda row: row[0], reverse=True)
+    length = best_prefix([p for p, _ in scored])
+    return [game_id for _, game_id in scored[:length]]
+
+
 def predict(games):
     by_id = {game["id"]: game for game in games}
     eligible = [game for game in by_id.values() if game["visits"] < ELIGIBLE_LIMIT]
     if not eligible:
         return []
     drift = week_drift(by_id.values())
-    scored = []
-    for game in eligible:
-        log_odds = sum(w * x for w, x in zip(WEIGHTS, features(game, drift)))
-        scored.append((sigmoid(log_odds), game["id"]))
-    scored.sort(key=lambda row: row[0], reverse=True)
-    length = best_prefix([p for p, _ in scored])
-    return [game_id for _, game_id in scored[:length]]
+    candidates = ((game["id"], features(game, drift)) for game in eligible)
+    return rank_candidates(candidates, WEIGHTS)
 
 
 def main():
